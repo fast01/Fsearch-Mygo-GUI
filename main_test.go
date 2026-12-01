@@ -98,6 +98,7 @@ func TestHintCoversFsearchSyntax(t *testing.T) {
 		"mian.rs",
 		"Content mode is smart-case",
 		"removes its Dock icon",
+		"clear the query and restore relevance",
 	} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q in hint: %q", want, tt.Texts())
@@ -329,6 +330,111 @@ func TestSpaceQuickLooksSelectedResult(t *testing.T) {
 	tt.Key(0, ui.KeySpace)
 	if len(previews) != 1 {
 		t.Fatalf("space in the search field previewed %q", previews[1:])
+	}
+}
+
+func TestQuickLookFallsBackOnUnsupported(t *testing.T) {
+	a := newApp(&fake{})
+	a.rows = nameRows(NameResult{Hits: sampleHits()})
+	a.resort()
+	a.selected = 0
+	want, ok := a.path(a.selected)
+	if !ok {
+		t.Fatal("no selected row")
+	}
+
+	var fallback []string
+	a.preview = func(string) error { return errors.ErrUnsupported }
+	a.previewFallback = func(p string) error {
+		fallback = append(fallback, p)
+		return nil
+	}
+	if !a.quickLook() {
+		t.Fatal("quickLook did not handle the selected row")
+	}
+	if len(fallback) != 1 || fallback[0] != want {
+		t.Fatalf("unsupported preview fell back to %q, want [%s]", fallback, want)
+	}
+	if a.err != "" {
+		t.Fatalf("unexpected error after fallback: %s", a.err)
+	}
+
+	// A real failure is not a platform mismatch: don't show two previews.
+	boom := errors.New("boom")
+	a.preview = func(string) error { return boom }
+	a.quickLook()
+	if len(fallback) != 1 {
+		t.Fatalf("ordinary error also fell back: %q", fallback)
+	}
+	if a.err != boom.Error() {
+		t.Fatalf("error = %q, want %q", a.err, boom)
+	}
+}
+
+// Escape steps back one level at a time: out of the query first, restoring
+// fsearch's ranking, then out of the window.
+func TestEscapeClearsThenHides(t *testing.T) {
+	a := newApp(&fake{hits: sampleHits()})
+	a.query = "main"
+	a.rows = nameRows(NameResult{Hits: sampleHits()})
+	a.sort = ui.SortOrder{Column: "name"}
+	a.resort()
+	hidden := 0
+	a.hide = func() { hidden++ }
+
+	tt := ui.NewTester(a.view, 980, 640)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.query != "" {
+		t.Errorf("query after Escape = %q, want empty", a.query)
+	}
+	if a.sort != (ui.SortOrder{}) {
+		t.Errorf("sort after Escape = %+v, want none", a.sort)
+	}
+	if len(a.sorted) != 0 {
+		t.Errorf("rows after Escape = %d, want 0", len(a.sorted))
+	}
+	if hidden != 0 {
+		t.Fatalf("first Escape hid the window (%d times)", hidden)
+	}
+
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if hidden != 1 {
+		t.Fatalf("second Escape hid the window %d times, want 1", hidden)
+	}
+}
+
+func TestEscapeWithEmptyQueryHides(t *testing.T) {
+	a := newApp(&fake{})
+	hidden := 0
+	a.hide = func() { hidden++ }
+	tt := ui.NewTester(a.view, 980, 640)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if hidden != 1 {
+		t.Fatalf("Escape hid the window %d times, want 1", hidden)
+	}
+}
+
+// Showing the window focuses the field and selects the text: the next
+// keystroke replaces the query instead of appending to it.
+func TestFocusSearchSelectsQuery(t *testing.T) {
+	a := newApp(&fake{})
+	a.query = "main"
+	tt := ui.NewTester(a.view, 980, 640)
+	tt.Frame()
+	a.focusSearch()
+	tt.Frame()
+	if !tt.Focused("Search files") {
+		t.Fatal("search field did not get the focus")
+	}
+	tt.Type("x")
+	tt.Frame()
+	if a.query != "x" {
+		t.Fatalf("typing after focus = %q, want x", a.query)
 	}
 }
 

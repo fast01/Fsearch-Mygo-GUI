@@ -29,11 +29,12 @@ var quitting bool
 // setupShell turns the app into a menu-bar resident with a global hotkey:
 //   - a template icon in the macOS menu bar (left click toggles the window,
 //     right click opens a menu with Show and Quit);
-//   - a global shortcut that shows and focuses the window from anywhere;
+//   - a global shortcut that shows the window and focuses its search field
+//     from anywhere, with the current query selected for quick replacement;
 //   - closing the window hides it and its Dock icon instead of quitting, so
 //     fsearch's status and the search state survive; the Dock icon returns
 //     when the window shows again, and only Quit (menu or Cmd+Q) exits.
-func setupShell(win *mygo.Window) {
+func setupShell(win *mygo.Window, onShow func()) {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		Icon:           trayIcon(),
 		IconIsTemplate: true,
@@ -42,9 +43,9 @@ func setupShell(win *mygo.Window) {
 	if err != nil {
 		log.Printf("menu bar icon: %v", err)
 	} else {
-		tray.OnClick(func() { toggleWindow(win) })
+		tray.OnClick(func() { toggleWindow(win, onShow) })
 		menu := mygo.NewMenu([]*mygo.MenuItem{
-			{Label: "Show FSearch", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow(win) }},
+			{Label: "Show FSearch", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow(win, onShow) }},
 			mygo.Separator(),
 			{Role: mygo.RoleQuit},
 		})
@@ -71,7 +72,7 @@ func setupShell(win *mygo.Window) {
 
 	for _, acc := range hotkeys {
 		key := acc
-		if err := mygo.GlobalShortcut.Register(key, func() { showWindow(win) }); err != nil {
+		if err := mygo.GlobalShortcut.Register(key, func() { showWindow(win, onShow) }); err != nil {
 			log.Printf("global shortcut %s unavailable: %v", key, err)
 			continue
 		}
@@ -80,7 +81,7 @@ func setupShell(win *mygo.Window) {
 	}
 }
 
-func showWindow(win *mygo.Window) {
+func showWindow(win *mygo.Window, onShow func()) {
 	// accessory mode (a hidden Dock icon) can still show windows, but going
 	// back to the regular policy first keeps the window active and in the
 	// app switcher while it is on screen.
@@ -89,6 +90,9 @@ func showWindow(win *mygo.Window) {
 	}
 	win.Show()
 	win.Focus()
+	if onShow != nil {
+		onShow()
+	}
 }
 
 // hideWindow keeps the daemon and search state alive but takes the window and
@@ -100,11 +104,11 @@ func hideWindow(win *mygo.Window) {
 	}
 }
 
-func toggleWindow(win *mygo.Window) {
+func toggleWindow(win *mygo.Window, onShow func()) {
 	if win.IsVisible() {
 		hideWindow(win)
 	} else {
-		showWindow(win)
+		showWindow(win, onShow)
 	}
 }
 

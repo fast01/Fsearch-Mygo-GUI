@@ -1,14 +1,18 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -27,6 +31,8 @@ const (
 	// contentDebounce is longer: a content search reads files.
 	contentDebounce = 350 * time.Millisecond
 )
+
+var searchIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`))
 
 // row is one line of the results table: a file found by name, or one
 // matching line of a file found by content.
@@ -47,12 +53,16 @@ type row struct {
 // app is the state the window shows. The view reads it on the main thread;
 // searches run elsewhere and change it through win.Update.
 type app struct {
-	searcher Searcher
-	preview  func(string) error
-	win      *mygo.Window
+	searcher        Searcher
+	preview         func(string) error
+	previewFallback func(string) error
+	hide            func()
+	win             *mygo.Window
+	searchInput     ui.Handle
 
-	query string
-	mode  int
+	query       string
+	mode        int
+	selectQuery bool // focus the search box and select its text on the next frame
 
 	rows     []row
 	sorted   []row
@@ -78,7 +88,7 @@ type app struct {
 }
 
 func newApp(s Searcher) *app {
-	a := &app{searcher: s, selected: -1, preview: mygo.Shell.PreviewItem}
+	a := &app{searcher: s, selected: -1, preview: mygo.Shell.PreviewItem, previewFallback: quickLookWithQLManage}
 	a.table.Selected = &a.selected
 	a.table.Selection = &a.chosen
 	a.table.Sort = &a.sort
@@ -118,6 +128,18 @@ func (a *app) view(c *ui.Context) {
 	a.drain()
 	a.tick(c)
 
+	// Escape steps back: first out of a query, then out of the window.
+	// Handle it before building the field so the cleared value is what the
+	// input sees this frame. The launcher example in MyGo uses the same
+	// two-stage behavior.
+	if c.Shortcut(0, ui.KeyEscape) {
+		if strings.TrimSpace(a.query) != "" {
+			a.resetQuery()
+		} else if a.hide != nil {
+			a.hide()
+		}
+	}
+
 	ui.Column(c).Fill().Children(func() {
 		a.toolbar(c)
 		ui.Divider(c)
@@ -146,18 +168,36 @@ func (a *app) tick(c *ui.Context) {
 }
 
 func (a *app) toolbar(c *ui.Context) ui.Element {
+	t := c.Theme()
 	return ui.Row(c).Padding(10).Gap(10).Children(func() {
-		search := ui.SearchField(c.Key("search"), &a.query).Label("Search files").Grow(1)
-		if search.Changed() {
-			a.pending = time.Now()
-			if strings.TrimSpace(a.query) == "" {
-				a.clear()
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
+			ui.Icon(c, searchIcon).FontSize(18).TextColor(t.TextMuted)
+			// A bound TextInput, rather than SearchField, exposes the input
+			// itself: the global shortcut can focus it and select the query.
+			search := ui.TextInput(c.Key("search"), &a.query).
+				Label("Search files").Placeholder("Search").Grow(1).
+				Bind(&a.searchInput)
+			if a.selectQuery {
+				a.selectQuery = false
+				search.SetTextSelection(0, utf8.RuneCountInString(a.query))
 			}
-		}
-		if search.Submitted() {
-			a.pending = time.Time{}
-			a.startSearch()
-		}
+			if search.Changed() {
+				if strings.TrimSpace(a.query) == "" {
+					a.resetQuery()
+				} else {
+					a.pending = time.Now()
+				}
+			}
+			if search.Submitted() {
+				a.pending = time.Time{}
+				a.startSearch()
+			}
+			if a.query != "" {
+				if ui.Button(c.Key("clear"), "×").Label("Clear search").Tooltip("Clear search (Esc)").Clicked() {
+					a.resetQuery()
+				}
+			}
+		})
 		// Column sorting is useful, but MyGo's single-sort header only
 		// toggles ascending/descending: there is no click that goes back to
 		// the order fsearch ranked the results in. Keep a visible way out.
@@ -179,6 +219,24 @@ func (a *app) clear() {
 	a.selected = -1
 	a.chosen.Clear()
 	a.err, a.notice, a.busy = "", "", false
+}
+
+// resetQuery empties the search box and returns to the ranking fsearch
+// gave us: an empty window should not remember a column sort.
+func (a *app) resetQuery() {
+	a.query = ""
+	a.pending = time.Time{}
+	a.sort = ui.SortOrder{}
+	a.clear()
+	a.searchInput.Focus()
+}
+
+// focusSearch is called whenever the window is shown by the global
+// shortcut, the menu-bar icon or a Dock activation. Selecting the text
+// lets the next keystroke replace the previous query.
+func (a *app) focusSearch() {
+	a.selectQuery = true
+	a.searchInput.Focus()
 }
 
 func (a *app) results(c *ui.Context) ui.Element {
@@ -309,7 +367,8 @@ func (a *app) hint(c *ui.Context) ui.Element {
 			ui.Divider(c)
 			hintHeading(c, "QUICK ACCESS")
 			hintRow(c, "⌘⇧Space", "show FSearch from anywhere (menu-bar icon also works)")
-			ui.Text(c, "Closing this window hides it to the menu bar and removes its Dock icon; the Dock icon returns when the window shows again. The index keeps updating in the background. Choose Quit from the menu-bar icon to exit.").TextColor(t.TextMuted).MaxWidth(760)
+			hintRow(c, "Esc", "clear the query and restore relevance; press again to hide the window")
+			ui.Text(c, "Showing the window focuses the search box and selects the current query, so typing replaces it. Closing this window hides it to the menu bar and removes its Dock icon; the Dock icon returns when the window shows again. The index keeps updating in the background. Choose Quit from the menu-bar icon to exit.").TextColor(t.TextMuted).MaxWidth(760)
 
 			ui.Divider(c)
 			hintHeading(c, "TRY IT")
@@ -581,12 +640,34 @@ func (a *app) quickLook() bool {
 	if !ok {
 		return false
 	}
-	if err := a.preview(p); err != nil {
+	err := a.preview(p)
+	// MyGo's Objective-C Quick Look bridge relies on QLPreviewPanel being
+	// present in QuickLook.framework. It isn't on older systems such as
+	// Intel macOS 12, where it reports ErrUnsupported. Fall back to the
+	// system's qlmanage, which is the same Quick Look panel Finder uses.
+	if errors.Is(err, errors.ErrUnsupported) {
+		err = a.previewFallback(p)
+	}
+	if err != nil {
 		a.err = err.Error()
 	} else {
 		a.err = ""
 	}
 	return true
+}
+
+// quickLookWithQLManage opens the system Quick Look panel in a short-lived
+// helper process. It starts the command without waiting, so the UI thread is
+// free while the panel is open.
+func quickLookWithQLManage(path string) error {
+	cmd := exec.Command("/usr/bin/qlmanage", "-p", path)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func (a *app) open(p string) {
@@ -643,10 +724,11 @@ func main() {
 	// window back instead of leaving the process running with nothing to see.
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		if !hasVisibleWindows && a.win != nil && !a.win.IsDestroyed() {
-			showWindow(a.win)
+			showWindow(a.win, a.focusSearch)
 		}
 	})
 	mygo.App.WhenReady(func() {
+		a.hide = func() { hideWindow(a.win) }
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "FSearch",
 			Width:     980,
@@ -656,7 +738,7 @@ func main() {
 			StateKey:  "main",
 			Content:   ui.View(a.view),
 		})
-		setupShell(a.win)
+		setupShell(a.win, a.focusSearch)
 		go a.refreshStatus()
 	})
 	if err := mygo.App.Run(); err != nil {

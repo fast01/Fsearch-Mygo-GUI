@@ -11,6 +11,9 @@ the whole-disk file search for macOS, written in Go with
   Space shows it in macOS Quick Look. Right-click for *Open*, *Reveal in Finder*
   and *Copy Path*. Cmd/Shift-click chooses several rows, which those actions
   apply to together.
+- `Esc` clears the query and restores the relevance order; with an empty query
+  it hides the window. ⌘⇧Space (or the menu-bar icon) shows the window with
+  the search box focused and its text selected, so typing replaces the query.
 - The status bar shows fsearch's own search time, the index size, and progress
   while content is still being indexed.
 
